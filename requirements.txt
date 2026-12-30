@@ -1,0 +1,9 @@
+langgraph
+langgraph-checkpoint-postgres
+psycopg[binary]
+langfuse 
+pydantic
+langchain-openai
+langchain-core
+python-dotenv
+pytest
