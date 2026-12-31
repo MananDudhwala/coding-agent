@@ -104,3 +104,74 @@ def extract_json_object(raw: str)->dict[str, Any]:
     if not isinstance(parsed, dict):
         raise ValueError(f"Expected a JSON object (dict), got {type(parsed).__name__}.")
     return parsed
+
+def parse_planner_output(raw: str) -> PlannerOutput:
+    plan = PlannerOutput.model_validate(extract_json_object(raw))
+        # Deterministic overrides — never trust the LLM alone on hard escalation rules
+    override_reasons: list[str] = []
+
+    if len(plan.files_to_modify) > 6:
+        override_reasons.append( f"Plan modifies {len(plan.files_to_modify)} files (limit is 6).")
+    if plan.risk_level == "high":
+        override_reasons.append("Plan risk_level is 'high'.")
+
+    if override_reasons:
+        existing = (plan.escalation_reason or "").strip()
+        all_reasons = [existing, *override_reasons] if existing else override_reasons
+        plan = plan.model_copy(
+            update={
+                "requires_human": True,
+                "escalation_reason": "; ".join(all_reasons),
+            }
+        )
+
+    return plan
+
+def parse_executor_output(raw: str) -> ExecutorOutput:
+    output = ExecutorOutput.model_validate(extract_json_object(raw))
+
+    if output.status == "blocked" and not output.blockers:
+        fallback = output.notes.strip() or "Executor reported blocked without details."
+        output = output.model_copy(update={"blockers": [fallback]})
+
+    return output
+
+
+    def parse_verifier_output(raw: str, verifiy_exit_code: int) -> VerifierOutput:
+        lines = raw.splitlines()
+        first_idx: int | None = None
+        for idx, line in enumerate(lines):
+            if line.strip():
+                first_idx = idx
+                break
+        if first_idx is None:
+                raise ValueError("Empty verifier response; first line must be PASS, FAIL, or ESCALATE.")
+
+        first_line = lines[first_idx].strip()
+        if first_line not in _VALID_VERDICTS:
+            raise ValueError(
+                f"Verifier first line must be strictly PASS, FAIL, or ESCALATE; got {first_line!r}."
+            )   
+        rest = "\n".join(lines[first_idx + 1 :])
+        output = VerifierOutput.model_validate(extract_json_object(rest))
+        if output.verdict != first_line:
+            raise ValueError(
+            f"Verifier verdict mismatch: first line is {first_line!r}, JSON verdict is {output.verdict!r}."
+        )
+
+    # Deterministic override — a failing verify.sh can NEVER pass
+        if verify_exit_code != 0:
+            updates: dict[str, Any] = {"checks_passed": False}
+            if output.verdict == "PASS":
+                issue = f"scripts/verify.sh exited with non-zero code {verify_exit_code}."
+                updates["verdict"] = "FAIL"
+                updates["issues"] = [*output.issues, issue]
+                updates["retry_instructions"] = (
+                output.retry_instructions
+                or f"Fix all failures reported by scripts/verify.sh (exit code {verify_exit_code}) and re-run verification."
+            )
+            output = output.model_copy(update=updates)
+
+        return output
+
+
